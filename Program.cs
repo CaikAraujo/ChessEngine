@@ -67,6 +67,7 @@ internal sealed class ChessForm : Form
     private readonly CheckBox _showHintCheck = new();
     private readonly CheckBox _strongAntiDrawCheck = new();
     private readonly CheckBox _mateInFewMovesCheck = new();
+    private readonly CheckBox _proEngineCheck = new();
     private readonly Label _hintLabel = new();
     private readonly CheckBox _rotateBoardCheck = new();
     private readonly Label _accuracyLabel = new();
@@ -147,6 +148,7 @@ internal sealed class ChessForm : Form
         _showHintCheck.CheckedChanged += (_, _) => RefreshHint();
         _strongAntiDrawCheck.CheckedChanged += (_, _) => RefreshHint();
         _mateInFewMovesCheck.CheckedChanged += (_, _) => RefreshHint();
+        _proEngineCheck.CheckedChanged += (_, _) => RefreshHint();
         _rotateBoardCheck.CheckedChanged += (_, _) => { _boardRotated = _rotateBoardCheck.Checked; Render(); RefreshHint(); };
         FormClosing += (_, _) => Engine.SaveLearning();
 
@@ -226,7 +228,7 @@ internal sealed class ChessForm : Form
             BackColor = SidebarBg,
             Font = new Font("Segoe UI", 10),
             Dock = DockStyle.Top,
-            Height = 166,
+            Height = 192,
             Padding = new Padding(10, 8, 10, 4)
         };
         _showHintCheck.Text = "Mostrar melhor lance";
@@ -247,12 +249,19 @@ internal sealed class ChessForm : Form
         _mateInFewMovesCheck.Dock = DockStyle.Top;
         _mateInFewMovesCheck.Height = 24;
         _mateInFewMovesCheck.Font = new Font("Segoe UI", 9);
+        _proEngineCheck.Text = "Modo Pro (Stockfish/UCI)";
+        _proEngineCheck.Checked = false;
+        _proEngineCheck.ForeColor = Color.White;
+        _proEngineCheck.Dock = DockStyle.Top;
+        _proEngineCheck.Height = 24;
+        _proEngineCheck.Font = new Font("Segoe UI", 9);
         _hintLabel.Dock = DockStyle.Fill;
         _hintLabel.Font = new Font("Segoe UI", 10, FontStyle.Bold);
         _hintLabel.ForeColor = HintTo;
         _hintLabel.TextAlign = ContentAlignment.TopLeft;
         _hintLabel.AutoEllipsis = true;
         hintBox.Controls.Add(_hintLabel);
+        hintBox.Controls.Add(_proEngineCheck);
         hintBox.Controls.Add(_mateInFewMovesCheck);
         hintBox.Controls.Add(_strongAntiDrawCheck);
         hintBox.Controls.Add(_showHintCheck);
@@ -575,13 +584,12 @@ internal sealed class ChessForm : Form
         }
         else
         {
-            (bestMove, bestScore) = Engine.FindBestMoveAndScore(
+            TryGetBestMove(
                 posBefore,
-                MaxSearchDepth,
                 EvalTimeMs,
                 repetition,
-                RepetitionPenalty,
-                _mateInFewMovesCheck.Checked);
+                out bestMove,
+                out bestScore);
         }
 
         var userScore = move.Equals(bestMove)
@@ -665,13 +673,12 @@ internal sealed class ChessForm : Form
         var repetition = BuildRepetitionMap();
         _ = Task.Run(() =>
         {
-            var (best, bestScore) = Engine.FindBestMoveAndScore(
+            TryGetBestMove(
                 snapshot,
-                MaxSearchDepth,
                 HintTimeMs,
                 repetition,
-                RepetitionPenalty,
-                _mateInFewMovesCheck.Checked);
+                out var best,
+                out var bestScore);
             if (best.IsEmpty || cts.Token.IsCancellationRequested) return;
             BeginInvoke(() =>
             {
@@ -685,6 +692,30 @@ internal sealed class ChessForm : Form
                 Render();
             });
         }, cts.Token);
+    }
+
+    private void TryGetBestMove(
+        Position position,
+        int thinkTimeMs,
+        Dictionary<ulong, int> repetition,
+        out ChessMove bestMove,
+        out int bestScore)
+    {
+        if (_proEngineCheck.Checked &&
+            UciEngineService.TryFindBestMove(position, thinkTimeMs, out var proMove, out var proScore))
+        {
+            bestMove = proMove;
+            bestScore = proScore;
+            return;
+        }
+
+        (bestMove, bestScore) = Engine.FindBestMoveAndScore(
+            position,
+            MaxSearchDepth,
+            thinkTimeMs,
+            repetition,
+            RepetitionPenalty,
+            _mateInFewMovesCheck.Checked);
     }
 
     private Dictionary<ulong, int> BuildRepetitionMap()
@@ -1261,6 +1292,7 @@ internal static class Engine
     private const int INF = 1_000_000;
     private const int MateScore = 900_000;
     private const int MateScoreWindow = 2048;
+    private const int AspirationWindow = 55;
     private static readonly Dictionary<ulong, Dictionary<ChessMove, int>> LearnedMoveWeights = new();
     private static readonly Dictionary<ulong, List<ChessMove>> OpeningBook = new();
     private static readonly string LearningDir =
@@ -1320,6 +1352,9 @@ internal static class Engine
         var legalMoves = pos.GenerateLegalMoves();
         if (legalMoves.Count == 0) return (new ChessMove(-1, -1), 0);
 
+        if (TablebaseService.TryProbe(pos, out var tablebaseMove, out var tablebaseScore))
+            return (tablebaseMove, tablebaseScore);
+
         if (!preferFastMate && TryGetBookMove(pos, legalMoves, out var bookMove))
             return (bookMove, 20);
 
@@ -1341,7 +1376,36 @@ internal static class Engine
         {
             try
             {
-                var (iterMove, iterScore) = SearchRoot(pos, legalMoves, depth, ctx);
+                var alpha = -INF;
+                var beta = INF;
+                if (depth >= 3 && bestScore > -INF / 2)
+                {
+                    alpha = Math.Max(-INF, bestScore - AspirationWindow);
+                    beta = Math.Min(INF, bestScore + AspirationWindow);
+                }
+
+                ChessMove iterMove;
+                int iterScore;
+                while (true)
+                {
+                    (iterMove, iterScore) = SearchRoot(pos, legalMoves, depth, ctx, alpha, beta);
+                    if (iterScore <= alpha && alpha > -INF)
+                    {
+                        alpha = Math.Max(-INF, alpha - AspirationWindow * 2);
+                        beta = Math.Min(INF, beta + AspirationWindow);
+                        continue;
+                    }
+
+                    if (iterScore >= beta && beta < INF)
+                    {
+                        alpha = Math.Max(-INF, alpha - AspirationWindow);
+                        beta = Math.Min(INF, beta + AspirationWindow * 2);
+                        continue;
+                    }
+
+                    break;
+                }
+
                 if (!iterMove.IsEmpty)
                 {
                     if (IsBetterScore(iterScore, bestScore, preferFastMate))
@@ -1363,10 +1427,14 @@ internal static class Engine
         return (bestMove, bestScore);
     }
 
-    private static (ChessMove move, int score) SearchRoot(Position pos, List<ChessMove> rootMoves, int depth, SearchContext ctx)
+    private static (ChessMove move, int score) SearchRoot(
+        Position pos,
+        List<ChessMove> rootMoves,
+        int depth,
+        SearchContext ctx,
+        int alpha,
+        int beta)
     {
-        var alpha = -INF;
-        var beta = INF;
         var bestScore = -INF;
         var bestMove = rootMoves[0];
 
@@ -1609,6 +1677,10 @@ internal static class Engine
 
         CheckTimeout(ctx);
 
+        var inCheck = pos.IsInCheck(pos.WhiteToMove);
+        if (inCheck && depth > 0 && depth < 12)
+            depth++;
+
         if (depth <= 0)
         {
             var q = Quiescence(pos, alpha, beta, ply, ctx);
@@ -1648,10 +1720,26 @@ internal static class Engine
         var best = int.MinValue + 1;
         var bestMove = legalMoves[0];
         var sideIndex = pos.WhiteToMove ? 0 : 1;
-        foreach (var move in legalMoves)
+        for (var i = 0; i < legalMoves.Count; i++)
         {
+            var move = legalMoves[i];
             var child = pos.MakeMove(move);
-            var score = -Negamax(child, depth - 1, -beta, -alpha, ply + 1, ctx);
+            var allowLmr = depth >= 3 &&
+                           i >= 4 &&
+                           !inCheck &&
+                           !IsCapture(pos, move) &&
+                           move.Promotion == '\0';
+            int score;
+            if (allowLmr)
+            {
+                score = -Negamax(child, depth - 2, -alpha - 1, -alpha, ply + 1, ctx);
+                if (score > alpha)
+                    score = -Negamax(child, depth - 1, -beta, -alpha, ply + 1, ctx);
+            }
+            else
+            {
+                score = -Negamax(child, depth - 1, -beta, -alpha, ply + 1, ctx);
+            }
             if (IsBetterScore(score, best, ctx.PreferFastMate))
             {
                 best = score;
@@ -1879,6 +1967,8 @@ internal static class Engine
     private static int Evaluate(Position pos)
     {
         var score = 0;
+        var whiteBishops = 0;
+        var blackBishops = 0;
         for (var r = 0; r < 8; r++)
         for (var c = 0; c < 8; c++)
         {
@@ -1898,12 +1988,230 @@ internal static class Engine
             };
             var total = baseVal + Pst(p, sq, isWhite);
             score += isWhite ? total : -total;
+            if (p == 'B') whiteBishops++;
+            else if (p == 'b') blackBishops++;
         }
 
         // Heurística de cerco do rei: reduzir casas seguras do rei adversário.
         var whiteKingSafe = pos.CountKingSafeMoves(true);
         var blackKingSafe = pos.CountKingSafeMoves(false);
         score += (whiteKingSafe - blackKingSafe) * 12;
+
+        if (whiteBishops >= 2) score += 28;
+        if (blackBishops >= 2) score -= 28;
+
+        var whitePawnEval = EvaluatePawnStructure(pos, true);
+        var blackPawnEval = EvaluatePawnStructure(pos, false);
+        score += whitePawnEval - blackPawnEval;
+
+        score += EvaluateKingExposure(pos, true) - EvaluateKingExposure(pos, false);
+        score += EvaluateDevelopment(pos, true) - EvaluateDevelopment(pos, false);
+        score += EvaluateMobility(pos, true) - EvaluateMobility(pos, false);
+
+        return score;
+    }
+
+    private static int EvaluateMobility(Position pos, bool white)
+    {
+        var count = 0;
+        var forward = white ? -1 : 1;
+
+        bool IsOwn(char p) => p != '.' && char.IsUpper(p) == white;
+        bool IsEnemy(char p) => p != '.' && char.IsUpper(p) != white;
+
+        for (var r = 0; r < 8; r++)
+        for (var c = 0; c < 8; c++)
+        {
+            var piece = pos.Board[r, c];
+            if (!IsOwn(piece)) continue;
+            var lower = char.ToLowerInvariant(piece);
+
+            if (lower == 'n')
+            {
+                var jumps = new (int dr, int dc)[] { (-2, -1), (-2, 1), (-1, -2), (-1, 2), (1, -2), (1, 2), (2, -1), (2, 1) };
+                foreach (var (dr, dc) in jumps)
+                {
+                    var tr = r + dr;
+                    var tc = c + dc;
+                    if (tr is < 0 or > 7 || tc is < 0 or > 7) continue;
+                    var target = pos.Board[tr, tc];
+                    if (target == '.' || IsEnemy(target)) count++;
+                }
+                continue;
+            }
+
+            if (lower == 'b' || lower == 'r' || lower == 'q')
+            {
+                var dirs = lower switch
+                {
+                    'b' => new (int dr, int dc)[] { (-1, -1), (-1, 1), (1, -1), (1, 1) },
+                    'r' => new (int dr, int dc)[] { (-1, 0), (1, 0), (0, -1), (0, 1) },
+                    _ => new (int dr, int dc)[] { (-1, -1), (-1, 1), (1, -1), (1, 1), (-1, 0), (1, 0), (0, -1), (0, 1) }
+                };
+                foreach (var (dr, dc) in dirs)
+                {
+                    var tr = r + dr;
+                    var tc = c + dc;
+                    while (tr is >= 0 and <= 7 && tc is >= 0 and <= 7)
+                    {
+                        var target = pos.Board[tr, tc];
+                        if (target == '.')
+                        {
+                            count++;
+                        }
+                        else
+                        {
+                            if (IsEnemy(target)) count++;
+                            break;
+                        }
+
+                        tr += dr;
+                        tc += dc;
+                    }
+                }
+                continue;
+            }
+
+            if (lower == 'k')
+            {
+                for (var dr = -1; dr <= 1; dr++)
+                for (var dc = -1; dc <= 1; dc++)
+                {
+                    if (dr == 0 && dc == 0) continue;
+                    var tr = r + dr;
+                    var tc = c + dc;
+                    if (tr is < 0 or > 7 || tc is < 0 or > 7) continue;
+                    var target = pos.Board[tr, tc];
+                    if (target == '.' || IsEnemy(target)) count++;
+                }
+                continue;
+            }
+
+            if (lower == 'p')
+            {
+                var tr = r + forward;
+                if (tr is >= 0 and <= 7)
+                {
+                    if (c > 0 && IsEnemy(pos.Board[tr, c - 1])) count++;
+                    if (c < 7 && IsEnemy(pos.Board[tr, c + 1])) count++;
+                }
+            }
+        }
+
+        return count * 4;
+    }
+
+    private static int EvaluatePawnStructure(Position pos, bool white)
+    {
+        var pawnsByFile = new int[8];
+        var pawns = new List<(int r, int c)>(8);
+        var enemyPawn = white ? 'p' : 'P';
+        var score = 0;
+
+        for (var r = 0; r < 8; r++)
+        for (var c = 0; c < 8; c++)
+        {
+            var p = pos.Board[r, c];
+            if (p == (white ? 'P' : 'p'))
+            {
+                pawnsByFile[c]++;
+                pawns.Add((r, c));
+            }
+        }
+
+        for (var file = 0; file < 8; file++)
+            if (pawnsByFile[file] > 1)
+                score -= (pawnsByFile[file] - 1) * 14;
+
+        foreach (var (r, c) in pawns)
+        {
+            var hasLeft = c > 0 && pawnsByFile[c - 1] > 0;
+            var hasRight = c < 7 && pawnsByFile[c + 1] > 0;
+            if (!hasLeft && !hasRight) score -= 11;
+
+            var passed = true;
+            var start = white ? r - 1 : r + 1;
+            var end = white ? -1 : 8;
+            var step = white ? -1 : 1;
+            for (var rr = start; rr != end; rr += step)
+            {
+                for (var cc = Math.Max(0, c - 1); cc <= Math.Min(7, c + 1); cc++)
+                {
+                    if (pos.Board[rr, cc] == enemyPawn)
+                    {
+                        passed = false;
+                        break;
+                    }
+                }
+
+                if (!passed) break;
+            }
+
+            if (passed)
+            {
+                var advance = white ? (6 - r) : (r - 1);
+                score += 12 + Math.Max(0, advance) * 6;
+            }
+        }
+
+        return score;
+    }
+
+    private static int EvaluateKingExposure(Position pos, bool white)
+    {
+        var king = white ? 'K' : 'k';
+        var kr = -1;
+        var kc = -1;
+        for (var r = 0; r < 8; r++)
+        for (var c = 0; c < 8; c++)
+        {
+            if (pos.Board[r, c] == king)
+            {
+                kr = r;
+                kc = c;
+                break;
+            }
+        }
+
+        if (kr < 0) return -120;
+
+        var pawn = white ? 'P' : 'p';
+        var dir = white ? -1 : 1;
+        var shieldRow = kr + dir;
+        var score = 0;
+        if (shieldRow is >= 0 and <= 7)
+        {
+            for (var dc = -1; dc <= 1; dc++)
+            {
+                var col = kc + dc;
+                if (col is < 0 or > 7) continue;
+                if (pos.Board[shieldRow, col] != pawn)
+                    score -= 10;
+            }
+        }
+
+        return score;
+    }
+
+    private static int EvaluateDevelopment(Position pos, bool white)
+    {
+        var score = 0;
+        if (white)
+        {
+            if (pos.Board[7, 1] != 'N') score += 8;
+            if (pos.Board[7, 6] != 'N') score += 8;
+            if (pos.Board[7, 2] != 'B') score += 8;
+            if (pos.Board[7, 5] != 'B') score += 8;
+            if (pos.Board[7, 3] != 'Q') score += 3;
+        }
+        else
+        {
+            if (pos.Board[0, 1] != 'n') score += 8;
+            if (pos.Board[0, 6] != 'n') score += 8;
+            if (pos.Board[0, 2] != 'b') score += 8;
+            if (pos.Board[0, 5] != 'b') score += 8;
+            if (pos.Board[0, 3] != 'q') score += 3;
+        }
 
         return score;
     }
