@@ -68,6 +68,7 @@ internal sealed class ChessForm : Form
     private readonly CheckBox _strongAntiDrawCheck = new();
     private readonly CheckBox _mateInFewMovesCheck = new();
     private readonly CheckBox _proEngineCheck = new();
+    private readonly CheckBox _engineVsHumanCheck = new();
     private readonly Label _hintLabel = new();
     private readonly CheckBox _rotateBoardCheck = new();
     private readonly Label _accuracyLabel = new();
@@ -81,6 +82,7 @@ internal sealed class ChessForm : Form
     private ulong _bestMoveHintKey;
     private bool _hasBestHint;
     private CancellationTokenSource? _hintCts;
+    private CancellationTokenSource? _engineMoveCts;
     private bool _boardRotated;
     private SideStats _whiteStats;
     private SideStats _blackStats;
@@ -151,6 +153,7 @@ internal sealed class ChessForm : Form
         _strongAntiDrawCheck.CheckedChanged += (_, _) => RefreshHint();
         _mateInFewMovesCheck.CheckedChanged += (_, _) => RefreshHint();
         _proEngineCheck.CheckedChanged += (_, _) => RefreshHint();
+        _engineVsHumanCheck.CheckedChanged += (_, _) => OnEngineVsHumanToggled();
         _rotateBoardCheck.CheckedChanged += (_, _) => { _boardRotated = _rotateBoardCheck.Checked; Render(); RefreshHint(); };
         FormClosing += (_, _) => Engine.SaveLearning();
 
@@ -257,12 +260,19 @@ internal sealed class ChessForm : Form
         _proEngineCheck.Dock = DockStyle.Top;
         _proEngineCheck.Height = 24;
         _proEngineCheck.Font = new Font("Segoe UI", 9);
+        _engineVsHumanCheck.Text = "Máquina joga do meu lado";
+        _engineVsHumanCheck.Checked = false;
+        _engineVsHumanCheck.ForeColor = Color.White;
+        _engineVsHumanCheck.Dock = DockStyle.Top;
+        _engineVsHumanCheck.Height = 24;
+        _engineVsHumanCheck.Font = new Font("Segoe UI", 9);
         _hintLabel.Dock = DockStyle.Fill;
         _hintLabel.Font = new Font("Segoe UI", 10, FontStyle.Bold);
         _hintLabel.ForeColor = HintTo;
         _hintLabel.TextAlign = ContentAlignment.TopLeft;
         _hintLabel.AutoEllipsis = true;
         hintBox.Controls.Add(_hintLabel);
+        hintBox.Controls.Add(_engineVsHumanCheck);
         hintBox.Controls.Add(_proEngineCheck);
         hintBox.Controls.Add(_mateInFewMovesCheck);
         hintBox.Controls.Add(_strongAntiDrawCheck);
@@ -427,6 +437,7 @@ internal sealed class ChessForm : Form
     private void StartNewGame()
     {
         _hintCts?.Cancel();
+        _engineMoveCts?.Cancel();
         _position = Position.CreateInitial();
         _selectedSquare = -1;
         _bestMoveHint = null;
@@ -443,6 +454,7 @@ internal sealed class ChessForm : Form
         UpdateRankingPanel();
         Render();
         RefreshHint();
+        ScheduleEngineMoveIfNeeded();
     }
 
     private void UndoLastMove()
@@ -469,6 +481,7 @@ internal sealed class ChessForm : Form
         UpdateRankingPanel();
         Render();
         RefreshHint();
+        ScheduleEngineMoveIfNeeded();
     }
 
     private void OnSquareClick(object? sender, EventArgs e)
@@ -479,6 +492,12 @@ internal sealed class ChessForm : Form
         if (legalMoves.Count == 0)
         {
             UpdateGameEndStatus();
+            return;
+        }
+
+        if (_engineVsHumanCheck.Checked && IsPlayerSideToMove(_position))
+        {
+            _statusLabel.Text = "Aguarde a jogada da máquina no seu lado.";
             return;
         }
 
@@ -533,6 +552,7 @@ internal sealed class ChessForm : Form
         _selectedSquare = -1;
         Render();
         RefreshHint();
+        ScheduleEngineMoveIfNeeded();
     }
 
     private bool TryResolveCastleByRookClick(
@@ -785,6 +805,79 @@ internal sealed class ChessForm : Form
             repetition,
             RepetitionPenalty,
             preferFastMate);
+    }
+
+    private void OnEngineVsHumanToggled()
+    {
+        _engineMoveCts?.Cancel();
+        if (_engineVsHumanCheck.Checked)
+        {
+            _statusLabel.Text = "Modo máquina vs humano ativado: a máquina joga do seu lado do tabuleiro.";
+            ScheduleEngineMoveIfNeeded();
+        }
+        else
+        {
+            _statusLabel.Text = "Modo máquina vs humano desativado: ambos os lados são jogados manualmente.";
+        }
+    }
+
+    private void ScheduleEngineMoveIfNeeded()
+    {
+        _engineMoveCts?.Cancel();
+
+        if (!_engineVsHumanCheck.Checked)
+            return;
+
+        var legalMoves = _position.GenerateLegalMoves();
+        if (legalMoves.Count == 0)
+        {
+            UpdateGameEndStatus();
+            return;
+        }
+
+        // A máquina sempre joga do "seu lado" do tabuleiro,
+        // que é o lado definido por PlayerSideIsWhite.
+        if (!IsPlayerSideToMove(_position))
+            return;
+
+        _engineMoveCts = new CancellationTokenSource();
+        var cts = _engineMoveCts;
+        var snapshot = _position;
+        var repetition = BuildRepetitionMap();
+
+        _statusLabel.Text = "Máquina pensando no seu lado...";
+
+        _ = Task.Run(() =>
+        {
+            TryGetBestMove(
+                snapshot,
+                EvalTimeMs + 800,
+                repetition,
+                out var best,
+                out _);
+
+            if (best.IsEmpty || cts.Token.IsCancellationRequested)
+                return;
+
+            BeginInvoke(() =>
+            {
+                if (cts.Token.IsCancellationRequested)
+                    return;
+
+                // Garante que ainda seja a vez da máquina nesse lado.
+                if (!_engineVsHumanCheck.Checked || !IsPlayerSideToMove(_position))
+                    return;
+
+                PlayMove(best, _position);
+                _selectedSquare = -1;
+                Render();
+                RefreshHint();
+
+                // Após a jogada da máquina, agenda novamente caso ainda seja o lado dela
+                // (por exemplo, em posições onde a jogada leva a promoção, etc.).
+                ScheduleEngineMoveIfNeeded();
+            });
+        }, cts.Token);
     }
 
     private Dictionary<ulong, int> BuildRepetitionMap()
