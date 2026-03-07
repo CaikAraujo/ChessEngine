@@ -1,4 +1,6 @@
 using System.Globalization;
+using System.Diagnostics;
+using System.Text.Json;
 using System.Windows.Forms;
 
 namespace ChessTrainer;
@@ -15,7 +17,46 @@ internal static class Program
 
 internal sealed class ChessForm : Form
 {
-    private readonly record struct HistoryEntry(Position Position, int BestMoves, int ExcellentMoves, int Errors, int Blunders);
+    private readonly record struct SideStats(
+        int Brilliant,
+        int Best,
+        int Excellent,
+        int Good,
+        int Inaccuracies,
+        int Mistakes,
+        int Blunders)
+    {
+        public int Total => Brilliant + Best + Excellent + Good + Inaccuracies + Mistakes + Blunders;
+        public int AccuracyPercent
+        {
+            get
+            {
+                var weighted = Brilliant * 1.00
+                               + Best * 1.00
+                               + Excellent * 0.85
+                               + Good * 0.65
+                               + Inaccuracies * 0.40
+                               + Mistakes * 0.15;
+                return Total > 0 ? (int)Math.Round(100.0 * weighted / Total) : 0;
+            }
+        }
+
+        public SideStats Add(string symbol) => symbol switch
+        {
+            "!!" => this with { Brilliant = Brilliant + 1 },
+            "★" => this with { Best = Best + 1 },
+            "!" => this with { Excellent = Excellent + 1 },
+            "·" => this with { Good = Good + 1 },
+            "?" => this with { Inaccuracies = Inaccuracies + 1 },
+            "??" => this with { Mistakes = Mistakes + 1 },
+            _ => this with { Blunders = Blunders + 1 }
+        };
+    }
+
+    private readonly record struct HistoryEntry(
+        Position Position,
+        SideStats WhiteStats,
+        SideStats BlackStats);
 
     private readonly Button[,] _squares = new Button[8, 8];
     private readonly Label _statusLabel = new();
@@ -28,6 +69,8 @@ internal sealed class ChessForm : Form
     private readonly Label _hintLabel = new();
     private readonly CheckBox _rotateBoardCheck = new();
     private readonly Label _accuracyLabel = new();
+    private readonly Label _rankingWhiteLabel = new();
+    private readonly Label _rankingBlackLabel = new();
 
     private Position _position = Position.CreateInitial();
     private int _selectedSquare = -1;
@@ -37,10 +80,13 @@ internal sealed class ChessForm : Form
     private bool _hasBestHint;
     private CancellationTokenSource? _hintCts;
     private bool _boardRotated;
-    private int _bestMoves, _excellentMoves, _errors, _blunders;
+    private SideStats _whiteStats;
+    private SideStats _blackStats;
     private readonly Stack<HistoryEntry> _history = new();
 
-    private const int SearchDepth = 4;
+    private const int MaxSearchDepth = 8;
+    private const int HintTimeMs = 250;
+    private const int EvalTimeMs = 350;
 
     private int DisplayToBoard(int displayRow, int displayCol) =>
         _boardRotated ? (7 - displayRow) * 8 + (7 - displayCol) : displayRow * 8 + displayCol;
@@ -60,14 +106,16 @@ internal sealed class ChessForm : Form
 
     public ChessForm()
     {
+        Engine.LoadLearning();
         Text = "ChessTrainer";
-        Width = 820;
-        Height = 640;
+        Width = 980;
+        Height = 700;
         StartPosition = FormStartPosition.CenterScreen;
         BackColor = DarkBg;
         ForeColor = Color.White;
-        FormBorderStyle = FormBorderStyle.FixedSingle;
-        MaximizeBox = false;
+        FormBorderStyle = FormBorderStyle.Sizable;
+        MaximizeBox = true;
+        MinimumSize = new Size(920, 660);
 
         var root = new TableLayoutPanel
         {
@@ -76,14 +124,14 @@ internal sealed class ChessForm : Form
             RowCount = 1,
             Padding = new Padding(0)
         };
-        root.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 520));
-        root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+        root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 60f));
+        root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 40f));
         Controls.Add(root);
 
         var boardPanel = new Panel
         {
             Dock = DockStyle.Fill,
-            Padding = new Padding(16),
+            Padding = new Padding(14),
             BackColor = DarkBg
         };
         var board = BuildBoardPanel();
@@ -98,6 +146,7 @@ internal sealed class ChessForm : Form
         _showHintCheck.CheckedChanged += (_, _) => RefreshHint();
         _strongAntiDrawCheck.CheckedChanged += (_, _) => RefreshHint();
         _rotateBoardCheck.CheckedChanged += (_, _) => { _boardRotated = _rotateBoardCheck.Checked; Render(); RefreshHint(); };
+        FormClosing += (_, _) => Engine.SaveLearning();
 
         StartNewGame();
     }
@@ -108,7 +157,8 @@ internal sealed class ChessForm : Form
         {
             Dock = DockStyle.Fill,
             Padding = new Padding(12),
-            BackColor = SidebarBg
+            BackColor = SidebarBg,
+            AutoScroll = true
         };
 
         var turnBox = new GroupBox
@@ -118,7 +168,7 @@ internal sealed class ChessForm : Form
             BackColor = SidebarBg,
             Font = new Font("Segoe UI", 11, FontStyle.Bold),
             Dock = DockStyle.Top,
-            Height = 56,
+            Height = 64,
             Padding = new Padding(10, 8, 10, 4)
         };
         turnBox.Controls.Add(_turnLabel);
@@ -134,7 +184,7 @@ internal sealed class ChessForm : Form
             BackColor = SidebarBg,
             Font = new Font("Segoe UI", 10),
             Dock = DockStyle.Top,
-            Height = 48,
+            Height = 58,
             Padding = new Padding(10, 8, 10, 4)
         };
         _rotateBoardCheck.Text = "Girar (ver como pretas)";
@@ -150,7 +200,7 @@ internal sealed class ChessForm : Form
             BackColor = SidebarBg,
             Font = new Font("Segoe UI", 10),
             Dock = DockStyle.Top,
-            Height = 96,
+            Height = 118,
             Padding = new Padding(10, 8, 10, 4)
         };
         _accuracyLabel.Text = "Precisão: --";
@@ -174,7 +224,7 @@ internal sealed class ChessForm : Form
             BackColor = SidebarBg,
             Font = new Font("Segoe UI", 10),
             Dock = DockStyle.Top,
-            Height = 90,
+            Height = 140,
             Padding = new Padding(10, 8, 10, 4)
         };
         _showHintCheck.Text = "Mostrar melhor lance";
@@ -190,9 +240,10 @@ internal sealed class ChessForm : Form
         _strongAntiDrawCheck.Height = 24;
         _strongAntiDrawCheck.Font = new Font("Segoe UI", 9);
         _hintLabel.Dock = DockStyle.Fill;
-        _hintLabel.Font = new Font("Segoe UI", 11, FontStyle.Bold);
+        _hintLabel.Font = new Font("Segoe UI", 10, FontStyle.Bold);
         _hintLabel.ForeColor = HintTo;
-        _hintLabel.TextAlign = ContentAlignment.MiddleLeft;
+        _hintLabel.TextAlign = ContentAlignment.TopLeft;
+        _hintLabel.AutoEllipsis = true;
         hintBox.Controls.Add(_hintLabel);
         hintBox.Controls.Add(_strongAntiDrawCheck);
         hintBox.Controls.Add(_showHintCheck);
@@ -209,9 +260,63 @@ internal sealed class ChessForm : Form
         _movesList.Dock = DockStyle.Fill;
         _movesList.BackColor = Color.FromArgb(70, 76, 90);
         _movesList.ForeColor = Color.White;
-        _movesList.Font = new Font("Consolas", 10);
+        _movesList.Font = new Font("Consolas", 10.5f);
         _movesList.BorderStyle = BorderStyle.None;
         movesBox.Controls.Add(_movesList);
+
+        var rankingBox = new GroupBox
+        {
+            Text = " Ranking de lances ",
+            ForeColor = Color.White,
+            BackColor = SidebarBg,
+            Font = new Font("Segoe UI", 10),
+            Dock = DockStyle.Top,
+            Height = 156,
+            Padding = new Padding(10, 10, 10, 6)
+        };
+        var rankingLayout = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 2,
+            RowCount = 2
+        };
+        rankingLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
+        rankingLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
+        rankingLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 20f));
+        rankingLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+
+        var whiteTitle = new Label
+        {
+            Dock = DockStyle.Fill,
+            Text = "Brancas",
+            ForeColor = Color.FromArgb(220, 220, 220),
+            Font = new Font("Segoe UI", 9, FontStyle.Bold),
+            TextAlign = ContentAlignment.MiddleCenter
+        };
+        var blackTitle = new Label
+        {
+            Dock = DockStyle.Fill,
+            Text = "Pretas",
+            ForeColor = Color.FromArgb(220, 220, 220),
+            Font = new Font("Segoe UI", 9, FontStyle.Bold),
+            TextAlign = ContentAlignment.MiddleCenter
+        };
+
+        _rankingWhiteLabel.Dock = DockStyle.Fill;
+        _rankingWhiteLabel.Font = new Font("Consolas", 8.8f);
+        _rankingWhiteLabel.ForeColor = Color.FromArgb(220, 220, 220);
+        _rankingWhiteLabel.TextAlign = ContentAlignment.TopLeft;
+
+        _rankingBlackLabel.Dock = DockStyle.Fill;
+        _rankingBlackLabel.Font = new Font("Consolas", 8.8f);
+        _rankingBlackLabel.ForeColor = Color.FromArgb(220, 220, 220);
+        _rankingBlackLabel.TextAlign = ContentAlignment.TopLeft;
+
+        rankingLayout.Controls.Add(whiteTitle, 0, 0);
+        rankingLayout.Controls.Add(blackTitle, 1, 0);
+        rankingLayout.Controls.Add(_rankingWhiteLabel, 0, 1);
+        rankingLayout.Controls.Add(_rankingBlackLabel, 1, 1);
+        rankingBox.Controls.Add(rankingLayout);
 
         _newGameButton.Text = "Novo jogo";
         _newGameButton.Dock = DockStyle.Top;
@@ -225,7 +330,7 @@ internal sealed class ChessForm : Form
 
         _undoButton.Text = "Desfazer jogada";
         _undoButton.Dock = DockStyle.Top;
-        _undoButton.Height = 36;
+        _undoButton.Height = 38;
         _undoButton.FlatStyle = FlatStyle.Flat;
         _undoButton.BackColor = Color.FromArgb(99, 110, 114);
         _undoButton.ForeColor = Color.White;
@@ -234,7 +339,19 @@ internal sealed class ChessForm : Form
         _undoButton.Cursor = Cursors.Hand;
         _undoButton.Enabled = false;
 
+        var legendLabel = new Label
+        {
+            Dock = DockStyle.Top,
+            Height = 26,
+            Text = "!! Brilh.  ★ Melhor  ! Exc.  · Bom  ? Imp.  ?? Erro  ??? Cap.",
+            ForeColor = Color.FromArgb(210, 210, 210),
+            Font = new Font("Segoe UI", 8.5f),
+            TextAlign = ContentAlignment.MiddleLeft
+        };
+
         side.Controls.Add(movesBox);
+        side.Controls.Add(legendLabel);
+        side.Controls.Add(rankingBox);
         side.Controls.Add(hintBox);
         side.Controls.Add(statusBox);
         side.Controls.Add(rotateBox);
@@ -296,12 +413,14 @@ internal sealed class ChessForm : Form
         _bestMoveHintScore = 0;
         _bestMoveHintKey = 0;
         _hasBestHint = false;
-        _bestMoves = _excellentMoves = _errors = _blunders = 0;
+        _whiteStats = default;
+        _blackStats = default;
         _history.Clear();
         _movesList.Items.Clear();
         _undoButton.Enabled = false;
         _statusLabel.Text = "Clique numa peça e depois na casa de destino.";
         UpdateAccuracyLabel();
+        UpdateRankingPanel();
         Render();
         RefreshHint();
     }
@@ -312,10 +431,8 @@ internal sealed class ChessForm : Form
 
         var entry = _history.Pop();
         _position = entry.Position;
-        _bestMoves = entry.BestMoves;
-        _excellentMoves = entry.ExcellentMoves;
-        _errors = entry.Errors;
-        _blunders = entry.Blunders;
+        _whiteStats = entry.WhiteStats;
+        _blackStats = entry.BlackStats;
 
         _selectedSquare = -1;
         _bestMoveHint = null;
@@ -329,6 +446,7 @@ internal sealed class ChessForm : Form
         _undoButton.Enabled = _history.Count > 0;
         _statusLabel.Text = "Última jogada desfeita.";
         UpdateAccuracyLabel();
+        UpdateRankingPanel();
         Render();
         RefreshHint();
     }
@@ -388,19 +506,54 @@ internal sealed class ChessForm : Form
         RefreshHint();
     }
 
-    private static (string symbol, string name) GetMoveQuality(int bestScore, int userScore)
+    private static int MaterialForSide(Position pos, bool whiteSide)
     {
-        var diff = bestScore - userScore;
-        if (diff <= 0) return ("★", "Melhor");
-        if (diff <= 50) return ("!", "Excelente");
-        if (diff <= 200) return ("?", "Erro");
-        return ("??", "Capivarada");
+        var score = 0;
+        for (var r = 0; r < 8; r++)
+        for (var c = 0; c < 8; c++)
+        {
+            var p = pos.Board[r, c];
+            if (p == '.') continue;
+            if (char.IsUpper(p) != whiteSide) continue;
+            score += char.ToLowerInvariant(p) switch
+            {
+                'p' => 100, 'n' => 320, 'b' => 330, 'r' => 500, 'q' => 900, 'k' => 0, _ => 0
+            };
+        }
+        return score;
+    }
+
+    private static (string symbol, string name) GetMoveQuality(
+        int bestScore,
+        int userScore,
+        ChessMove move,
+        ChessMove bestMove,
+        Position posBefore)
+    {
+        var loss = Math.Max(0, bestScore - userScore);
+
+        // "Brilhante" apenas para sacrifício real com avaliação próxima do melhor.
+        var side = posBefore.WhiteToMove;
+        var beforeMaterial = MaterialForSide(posBefore, side);
+        var afterMaterial = MaterialForSide(posBefore.MakeMove(move), side);
+        var isSacrifice = afterMaterial <= beforeMaterial - 100;
+
+        if (isSacrifice && loss <= 35) return ("!!", "Brilhante");
+        if (move.Equals(bestMove) || loss <= 15) return ("★", "Melhor");
+        if (loss <= 60) return ("!", "Excelente");
+        if (loss <= 140) return ("·", "Bom");
+        if (loss <= 260) return ("?", "Imprecisão");
+        if (loss <= 500) return ("??", "Erro");
+        return ("???", "Capivarada");
     }
 
     private void PlayMove(ChessMove move, Position posBefore)
     {
         var repetition = BuildRepetitionMap();
-        _history.Push(new HistoryEntry(posBefore, _bestMoves, _excellentMoves, _errors, _blunders));
+        _history.Push(new HistoryEntry(
+            posBefore,
+            _whiteStats,
+            _blackStats));
         _undoButton.Enabled = true;
 
         var posKey = Engine.PositionKey(posBefore);
@@ -413,21 +566,29 @@ internal sealed class ChessForm : Form
         }
         else
         {
-            (bestMove, bestScore) = Engine.FindBestMoveAndScore(posBefore, SearchDepth, repetition, RepetitionPenalty);
+            (bestMove, bestScore) = Engine.FindBestMoveAndScore(
+                posBefore,
+                MaxSearchDepth,
+                EvalTimeMs,
+                repetition,
+                RepetitionPenalty);
         }
 
-        // Score de qualidade usa profundidade menor para manter fluidez da UI.
-        var qualityDepth = Math.Max(2, SearchDepth - 1);
         var userScore = move.Equals(bestMove)
             ? bestScore
-            : Engine.EvaluateMove(posBefore, move, qualityDepth, repetition, RepetitionPenalty);
-        var (symbol, qualityName) = GetMoveQuality(bestScore, userScore);
+            : Engine.EvaluateMove(
+                posBefore,
+                move,
+                MaxSearchDepth,
+                EvalTimeMs,
+                repetition,
+                RepetitionPenalty);
+        var (symbol, qualityName) = GetMoveQuality(bestScore, userScore, move, bestMove, posBefore);
 
-        if (symbol == "★") _bestMoves++;
-        else if (symbol == "!") _excellentMoves++;
-        else if (symbol == "?") _errors++;
-        else _blunders++;
+        if (posBefore.WhiteToMove) _whiteStats = _whiteStats.Add(symbol);
+        else _blackStats = _blackStats.Add(symbol);
         Engine.LearnFromMove(posBefore, move, symbol);
+        Engine.SaveLearning();
 
         _position = posBefore.MakeMove(move);
         var side = _position.WhiteToMove ? "Pretas" : "Brancas";
@@ -436,13 +597,36 @@ internal sealed class ChessForm : Form
         _movesList.TopIndex = _movesList.Items.Count - 1;
         _statusLabel.Text = $"Jogada: {move.ToExplicitString()}  {symbol} ({qualityName})";
         UpdateAccuracyLabel();
+        UpdateRankingPanel();
     }
 
     private void UpdateAccuracyLabel()
     {
-        var total = _bestMoves + _excellentMoves + _errors + _blunders;
-        var pct = total > 0 ? (int)Math.Round(100.0 * (_bestMoves + _excellentMoves) / total) : 0;
-        _accuracyLabel.Text = $"Precisão: {pct}%  (★{_bestMoves} !{_excellentMoves} ?{_errors} ??{_blunders})";
+        var total = _whiteStats.Total + _blackStats.Total;
+        var weighted = _whiteStats.AccuracyPercent * _whiteStats.Total + _blackStats.AccuracyPercent * _blackStats.Total;
+        var overall = total > 0 ? (int)Math.Round((double)weighted / total) : 0;
+        _accuracyLabel.Text = $"Precisão geral: {overall}%  |  Br: {_whiteStats.AccuracyPercent}%  Pr: {_blackStats.AccuracyPercent}%";
+    }
+
+    private void UpdateRankingPanel()
+    {
+        _rankingWhiteLabel.Text =
+            $"!!  {_whiteStats.Brilliant}\n" +
+            $"★   {_whiteStats.Best}\n" +
+            $"!   {_whiteStats.Excellent}\n" +
+            $"·   {_whiteStats.Good}\n" +
+            $"?   {_whiteStats.Inaccuracies}\n" +
+            $"??  {_whiteStats.Mistakes}\n" +
+            $"??? {_whiteStats.Blunders}";
+
+        _rankingBlackLabel.Text =
+            $"!!  {_blackStats.Brilliant}\n" +
+            $"★   {_blackStats.Best}\n" +
+            $"!   {_blackStats.Excellent}\n" +
+            $"·   {_blackStats.Good}\n" +
+            $"?   {_blackStats.Inaccuracies}\n" +
+            $"??  {_blackStats.Mistakes}\n" +
+            $"??? {_blackStats.Blunders}";
     }
 
     private void RefreshHint()
@@ -467,7 +651,12 @@ internal sealed class ChessForm : Form
         var repetition = BuildRepetitionMap();
         _ = Task.Run(() =>
         {
-            var (best, bestScore) = Engine.FindBestMoveAndScore(snapshot, SearchDepth, repetition, RepetitionPenalty);
+            var (best, bestScore) = Engine.FindBestMoveAndScore(
+                snapshot,
+                MaxSearchDepth,
+                HintTimeMs,
+                repetition,
+                RepetitionPenalty);
             if (best.IsEmpty || cts.Token.IsCancellationRequested) return;
             BeginInvoke(() =>
             {
@@ -587,7 +776,7 @@ internal sealed class ChessForm : Form
 
 internal readonly record struct ChessMove(int From, int To, char Promotion = '\0')
 {
-    public bool IsEmpty => From < 0 || To < 0;
+    public bool IsEmpty => From < 0 || To < 0 || From == To;
 
     public static bool TryParse(string input, out ChessMove move)
     {
@@ -863,12 +1052,48 @@ internal sealed class Position
 
 internal static class Engine
 {
-    private readonly record struct TTEntry(int Depth, int Score);
+    private enum TTFlag { Exact, LowerBound, UpperBound }
+    private readonly record struct TTEntry(int Depth, int Score, TTFlag Flag, ChessMove BestMove);
+
+    private sealed class SearchContext
+    {
+        public Stopwatch Stopwatch { get; init; } = Stopwatch.StartNew();
+        public int TimeLimitMs { get; init; }
+        public int RepetitionPenalty { get; init; }
+        public Dictionary<ulong, int> Repetition { get; init; } = new();
+        public Dictionary<ulong, TTEntry> TT { get; init; } = new(1 << 15);
+        public ChessMove?[,] Killers { get; init; } = new ChessMove?[64, 2];
+        public int[,,] History { get; init; } = new int[2, 64, 64];
+        public int NodeCounter;
+    }
+
+    private sealed class OpeningEntry
+    {
+        public List<string> PositionMoves { get; set; } = new();
+        public List<string> BookMoves { get; set; } = new();
+    }
+
+    private sealed class LearnedEntry
+    {
+        public ulong PositionKey { get; set; }
+        public string Move { get; set; } = "";
+        public int Weight { get; set; }
+    }
+
+    private const int INF = 1_000_000;
     private static readonly Dictionary<ulong, Dictionary<ChessMove, int>> LearnedMoveWeights = new();
+    private static readonly Dictionary<ulong, List<ChessMove>> OpeningBook = new();
+    private static readonly string LearningDir =
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ChessTrainer");
+    private static readonly string LearningFile = Path.Combine(LearningDir, "learning.json");
+    private static readonly string OpeningBookFileAppDir = Path.Combine(AppContext.BaseDirectory, "opening-book.json");
+    private static readonly string OpeningBookFileCwd = Path.Combine(Environment.CurrentDirectory, "opening-book.json");
+    private static bool LearningLoaded;
+    private static bool OpeningLoaded;
 
     public static ChessMove FindBestMove(Position pos, int depth)
     {
-        var (move, _) = FindBestMoveAndScore(pos, depth, null, 16);
+        var (move, _) = FindBestMoveAndScore(pos, Math.Max(1, depth), 250, null, 16);
         return move;
     }
 
@@ -891,54 +1116,117 @@ internal static class Engine
 
     public static (ChessMove move, int score) FindBestMoveAndScore(
         Position pos,
-        int depth,
+        int maxDepth,
+        int timeLimitMs,
         Dictionary<ulong, int>? repetitionMap,
         int repetitionPenalty)
     {
+        LoadOpeningBook();
         var legalMoves = pos.GenerateLegalMoves();
         if (legalMoves.Count == 0) return (new ChessMove(-1, -1), 0);
 
-        var bestScore = int.MinValue + 1;
-        var bestMove = legalMoves[0];
-        var tt = new Dictionary<ulong, TTEntry>(4096);
-        var repetition = repetitionMap is null ? new Dictionary<ulong, int>() : new Dictionary<ulong, int>(repetitionMap);
-        OrderMoves(pos, legalMoves);
+        if (TryGetBookMove(pos, legalMoves, out var bookMove))
+            return (bookMove, 20);
 
-        foreach (var move in legalMoves)
+        var ctx = new SearchContext
         {
-            var next = pos.MakeMove(move);
-            var score = -Negamax(next, depth - 1, -1_000_000, 1_000_000, tt, repetition, repetitionPenalty);
+            TimeLimitMs = Math.Max(40, timeLimitMs),
+            RepetitionPenalty = repetitionPenalty,
+            Repetition = repetitionMap is null ? new Dictionary<ulong, int>() : new Dictionary<ulong, int>(repetitionMap)
+        };
+
+        var bestMove = legalMoves[0];
+        var bestScore = -INF;
+
+        for (var depth = 1; depth <= Math.Max(1, maxDepth); depth++)
+        {
+            try
+            {
+                var (iterMove, iterScore) = SearchRoot(pos, legalMoves, depth, ctx);
+                if (!iterMove.IsEmpty)
+                {
+                    bestMove = iterMove;
+                    bestScore = iterScore;
+                }
+            }
+            catch (TimeoutException)
+            {
+                break;
+            }
+
+            if (ctx.Stopwatch.ElapsedMilliseconds >= ctx.TimeLimitMs)
+                break;
+        }
+
+        return (bestMove, bestScore);
+    }
+
+    private static (ChessMove move, int score) SearchRoot(Position pos, List<ChessMove> rootMoves, int depth, SearchContext ctx)
+    {
+        var alpha = -INF;
+        var beta = INF;
+        var bestScore = -INF;
+        var bestMove = rootMoves[0];
+
+        var key = PositionKey(pos);
+        ctx.TT.TryGetValue(key, out var ttEntry);
+        var ordered = new List<ChessMove>(rootMoves);
+        OrderMoves(pos, ordered, 0, ttEntry.BestMove, ctx, tacticalOnly: false);
+
+        foreach (var move in ordered)
+        {
+            CheckTimeout(ctx);
+            var child = pos.MakeMove(move);
+            var score = -Negamax(child, depth - 1, -beta, -alpha, 1, ctx);
             if (score > bestScore)
             {
                 bestScore = score;
                 bestMove = move;
             }
+            if (score > alpha) alpha = score;
         }
 
+        ctx.TT[key] = new TTEntry(depth, bestScore, TTFlag.Exact, bestMove);
         return (bestMove, bestScore);
     }
 
     public static int EvaluateMove(
         Position pos,
         ChessMove move,
-        int depth,
+        int maxDepth,
+        int timeLimitMs,
         Dictionary<ulong, int>? repetitionMap,
         int repetitionPenalty)
     {
         var next = pos.MakeMove(move);
-        var tt = new Dictionary<ulong, TTEntry>(2048);
-        var repetition = repetitionMap is null ? new Dictionary<ulong, int>() : new Dictionary<ulong, int>(repetitionMap);
-        return -Negamax(next, depth - 1, -1_000_000, 1_000_000, tt, repetition, repetitionPenalty);
+        var ctx = new SearchContext
+        {
+            TimeLimitMs = Math.Max(40, timeLimitMs),
+            RepetitionPenalty = repetitionPenalty,
+            Repetition = repetitionMap is null ? new Dictionary<ulong, int>() : new Dictionary<ulong, int>(repetitionMap)
+        };
+
+        try
+        {
+            return -Negamax(next, Math.Max(0, maxDepth - 1), -INF, INF, 1, ctx);
+        }
+        catch (TimeoutException)
+        {
+            return -EvaluatePerspective(next);
+        }
     }
 
     public static void LearnFromMove(Position pos, ChessMove move, string qualitySymbol)
     {
         var delta = qualitySymbol switch
         {
+            "!!" => 4,
             "★" => 3,
             "!" => 2,
-            "?" => -1,
+            "·" => 1,
+            "?" => 0,
             "??" => -2,
+            "???" => -3,
             _ => 0
         };
         if (delta == 0) return;
@@ -955,58 +1243,257 @@ internal static class Engine
         map[move] = updated;
     }
 
+    public static void LoadLearning()
+    {
+        if (LearningLoaded) return;
+        LearningLoaded = true;
+        try
+        {
+            if (!File.Exists(LearningFile)) return;
+            var json = File.ReadAllText(LearningFile);
+            var entries = JsonSerializer.Deserialize<List<LearnedEntry>>(json);
+            if (entries is null) return;
+
+            foreach (var e in entries)
+            {
+                if (!ChessMove.TryParse(e.Move, out var move)) continue;
+                if (!LearnedMoveWeights.TryGetValue(e.PositionKey, out var map))
+                {
+                    map = new Dictionary<ChessMove, int>();
+                    LearnedMoveWeights[e.PositionKey] = map;
+                }
+                map[move] = Math.Clamp(e.Weight, -20, 20);
+            }
+        }
+        catch
+        {
+            // Ignora corrupção de arquivo sem quebrar o app.
+        }
+    }
+
+    private static void LoadOpeningBook()
+    {
+        if (OpeningLoaded) return;
+        OpeningLoaded = true;
+        OpeningBook.Clear();
+
+        // Livro padrão mínimo para iniciar bem as primeiras jogadas.
+        AddBookLine(Array.Empty<string>(), new[] { "e2e4", "d2d4", "g1f3", "c2c4" });
+        AddBookLine(new[] { "e2e4" }, new[] { "e7e5", "c7c5", "e7e6", "c7c6" });
+        AddBookLine(new[] { "d2d4" }, new[] { "d7d5", "g8f6", "e7e6" });
+        AddBookLine(new[] { "c2c4" }, new[] { "e7e5", "g8f6", "e7e6" });
+        AddBookLine(new[] { "g1f3" }, new[] { "d7d5", "g8f6", "c7c5" });
+        AddBookLine(new[] { "e2e4", "e7e5" }, new[] { "g1f3", "f1c4", "d2d4" });
+        AddBookLine(new[] { "e2e4", "c7c5" }, new[] { "g1f3", "c2c3", "d2d4" });
+        AddBookLine(new[] { "d2d4", "d7d5" }, new[] { "c2c4", "g1f3", "e2e3" });
+
+        try
+        {
+            var file = File.Exists(OpeningBookFileAppDir)
+                ? OpeningBookFileAppDir
+                : (File.Exists(OpeningBookFileCwd) ? OpeningBookFileCwd : null);
+            if (file is null) return;
+
+            var json = File.ReadAllText(file);
+            var entries = JsonSerializer.Deserialize<List<OpeningEntry>>(json);
+            if (entries is null) return;
+
+            foreach (var e in entries)
+                AddBookLine(e.PositionMoves, e.BookMoves);
+        }
+        catch
+        {
+            // Falha no book externo não deve quebrar o app.
+        }
+    }
+
+    private static void AddBookLine(IEnumerable<string> positionMoves, IEnumerable<string> bookMoves)
+    {
+        var pos = Position.CreateInitial();
+        foreach (var moveStr in positionMoves)
+        {
+            if (!ChessMove.TryParse(moveStr, out var move)) return;
+            var legal = pos.GenerateLegalMoves();
+            if (!legal.Contains(move)) return;
+            pos = pos.MakeMove(move);
+        }
+
+        var legalMoves = pos.GenerateLegalMoves();
+        var accepted = new List<ChessMove>();
+        foreach (var bm in bookMoves)
+        {
+            if (!ChessMove.TryParse(bm, out var move)) continue;
+            if (legalMoves.Contains(move)) accepted.Add(move);
+        }
+        if (accepted.Count == 0) return;
+
+        var key = PositionKey(pos);
+        if (!OpeningBook.TryGetValue(key, out var list))
+        {
+            list = new List<ChessMove>();
+            OpeningBook[key] = list;
+        }
+        foreach (var m in accepted)
+            if (!list.Contains(m)) list.Add(m);
+    }
+
+    private static bool TryGetBookMove(Position pos, List<ChessMove> legalMoves, out ChessMove move)
+    {
+        var key = PositionKey(pos);
+        if (!OpeningBook.TryGetValue(key, out var bookMoves) || bookMoves.Count == 0)
+        {
+            move = default;
+            return false;
+        }
+
+        move = bookMoves
+            .Where(legalMoves.Contains)
+            .OrderByDescending(m =>
+            {
+                if (!LearnedMoveWeights.TryGetValue(key, out var map)) return 0;
+                return map.TryGetValue(m, out var bias) ? bias : 0;
+            })
+            .FirstOrDefault();
+
+        return !move.IsEmpty;
+    }
+
+    public static void SaveLearning()
+    {
+        try
+        {
+            Directory.CreateDirectory(LearningDir);
+            var entries = new List<LearnedEntry>(4096);
+            foreach (var posPair in LearnedMoveWeights)
+            foreach (var movePair in posPair.Value)
+                entries.Add(new LearnedEntry
+                {
+                    PositionKey = posPair.Key,
+                    Move = movePair.Key.ToString(),
+                    Weight = movePair.Value
+                });
+
+            var json = JsonSerializer.Serialize(entries, new JsonSerializerOptions { WriteIndented = false });
+            File.WriteAllText(LearningFile, json);
+        }
+        catch
+        {
+            // Falha de IO não deve interromper cálculo/partida.
+        }
+    }
+
     private static int Negamax(
         Position pos,
         int depth,
         int alpha,
         int beta,
-        Dictionary<ulong, TTEntry> tt,
-        Dictionary<ulong, int> repetition,
-        int repetitionPenalty)
+        int ply,
+        SearchContext ctx)
     {
         var posHash = PositionKey(pos);
-        repetition.TryGetValue(posHash, out var seen);
-        if (seen >= 2) return -repetitionPenalty; // Desestimula repetição que tende a empate.
-        repetition[posHash] = seen + 1;
+        ctx.Repetition.TryGetValue(posHash, out var seen);
+        if (seen >= 2) return -ctx.RepetitionPenalty; // Desestimula repetição que tende a empate.
+        ctx.Repetition[posHash] = seen + 1;
 
-        if (depth == 0)
+        CheckTimeout(ctx);
+
+        if (depth <= 0)
         {
-            var eval = Evaluate(pos);
-            repetition[posHash] = seen;
-            return pos.WhiteToMove ? eval : -eval;
+            var q = Quiescence(pos, alpha, beta, ply, ctx);
+            ctx.Repetition[posHash] = seen;
+            return q;
         }
 
-        var key = PositionKey(pos) ^ ((ulong)depth << 1);
-        if (tt.TryGetValue(key, out var cached) && cached.Depth >= depth)
+        var key = posHash;
+        var originalAlpha = alpha;
+        ChessMove ttMove = default;
+        if (ctx.TT.TryGetValue(key, out var cached) && cached.Depth >= depth)
         {
-            repetition[posHash] = seen;
-            return cached.Score;
+            ttMove = cached.BestMove;
+            if (cached.Flag == TTFlag.Exact)
+            {
+                ctx.Repetition[posHash] = seen;
+                return cached.Score;
+            }
+            if (cached.Flag == TTFlag.LowerBound) alpha = Math.Max(alpha, cached.Score);
+            else if (cached.Flag == TTFlag.UpperBound) beta = Math.Min(beta, cached.Score);
+            if (alpha >= beta)
+            {
+                ctx.Repetition[posHash] = seen;
+                return cached.Score;
+            }
         }
 
         var legalMoves = pos.GenerateLegalMoves();
         if (legalMoves.Count == 0)
         {
-            repetition[posHash] = seen;
+            ctx.Repetition[posHash] = seen;
             if (pos.IsInCheck(pos.WhiteToMove)) return -100_000 + (4 - depth);
             return 0;
         }
 
-        OrderMoves(pos, legalMoves);
+        OrderMoves(pos, legalMoves, ply, ttMove, ctx, tacticalOnly: false);
         var best = int.MinValue + 1;
+        var bestMove = legalMoves[0];
+        var sideIndex = pos.WhiteToMove ? 0 : 1;
         foreach (var move in legalMoves)
         {
             var child = pos.MakeMove(move);
-            var score = -Negamax(child, depth - 1, -beta, -alpha, tt, repetition, repetitionPenalty);
-            if (score > best) best = score;
+            var score = -Negamax(child, depth - 1, -beta, -alpha, ply + 1, ctx);
+            if (score > best)
+            {
+                best = score;
+                bestMove = move;
+            }
             if (best > alpha) alpha = best;
-            if (alpha >= beta) break;
+            if (alpha >= beta)
+            {
+                if (!IsCapture(pos, move))
+                {
+                    UpdateKillers(ctx, ply, move);
+                    UpdateHistory(ctx, sideIndex, move, depth);
+                }
+                break;
+            }
         }
-        tt[key] = new TTEntry(depth, best);
-        repetition[posHash] = seen;
+
+        var flag = best <= originalAlpha ? TTFlag.UpperBound : (best >= beta ? TTFlag.LowerBound : TTFlag.Exact);
+        ctx.TT[key] = new TTEntry(depth, best, flag, bestMove);
+        ctx.Repetition[posHash] = seen;
         return best;
     }
 
-    private static void OrderMoves(Position pos, List<ChessMove> moves)
+    private static int Quiescence(Position pos, int alpha, int beta, int ply, SearchContext ctx)
+    {
+        CheckTimeout(ctx);
+
+        var standPat = EvaluatePerspective(pos);
+        if (standPat >= beta) return beta;
+        if (standPat > alpha) alpha = standPat;
+
+        var tacticalMoves = pos.GenerateLegalMoves()
+            .Where(m => IsTacticalMove(pos, m))
+            .ToList();
+        if (tacticalMoves.Count == 0) return alpha;
+
+        OrderMoves(pos, tacticalMoves, ply, default, ctx, tacticalOnly: true);
+        foreach (var move in tacticalMoves)
+        {
+            var child = pos.MakeMove(move);
+            var score = -Quiescence(child, -beta, -alpha, ply + 1, ctx);
+            if (score >= beta) return beta;
+            if (score > alpha) alpha = score;
+        }
+        return alpha;
+    }
+
+    private static void OrderMoves(
+        Position pos,
+        List<ChessMove> moves,
+        int ply,
+        ChessMove ttMove,
+        SearchContext ctx,
+        bool tacticalOnly)
     {
         static int PieceValue(char p) => char.ToLowerInvariant(p) switch
         {
@@ -1021,12 +1508,26 @@ internal static class Engine
             var target = pos.Board[tr, tc];
 
             var score = 0;
+            if (!ttMove.IsEmpty && m.Equals(ttMove))
+                score += 2_000_000;
             if (target != '.')
                 score += 10_000 + PieceValue(target) - PieceValue(attacker) / 10;
             if (m.Promotion != '\0')
                 score += 8_000;
 
-            // Bônus pequeno por centralização para ajudar ordenação.
+            if (!tacticalOnly)
+            {
+                if (ply < ctx.Killers.GetLength(0))
+                {
+                    if (ctx.Killers[ply, 0].HasValue && m.Equals(ctx.Killers[ply, 0]!.Value)) score += 900_000;
+                    else if (ctx.Killers[ply, 1].HasValue && m.Equals(ctx.Killers[ply, 1]!.Value)) score += 850_000;
+                }
+
+                var sideIdx = pos.WhiteToMove ? 0 : 1;
+                score += ctx.History[sideIdx, m.From, m.To];
+            }
+
+            // Bônus por centralização para ajudar ordenação.
             score += 14 - (Math.Abs(3 - tr) + Math.Abs(3 - tc)) * 2;
 
             // Aprendizado adaptativo: prioriza padrões bons do usuário para a mesma posição.
@@ -1038,6 +1539,43 @@ internal static class Engine
         }
 
         moves.Sort((a, b) => Score(b).CompareTo(Score(a)));
+    }
+
+    private static bool IsCapture(Position pos, ChessMove move)
+    {
+        var tr = move.To / 8; var tc = move.To % 8;
+        return pos.Board[tr, tc] != '.';
+    }
+
+    private static bool IsTacticalMove(Position pos, ChessMove move) =>
+        IsCapture(pos, move) || move.Promotion != '\0';
+
+    private static void UpdateKillers(SearchContext ctx, int ply, ChessMove move)
+    {
+        if (ply >= ctx.Killers.GetLength(0)) return;
+        if (ctx.Killers[ply, 0].HasValue && ctx.Killers[ply, 0]!.Value.Equals(move)) return;
+        ctx.Killers[ply, 1] = ctx.Killers[ply, 0];
+        ctx.Killers[ply, 0] = move;
+    }
+
+    private static void UpdateHistory(SearchContext ctx, int sideIdx, ChessMove move, int depth)
+    {
+        var bonus = depth * depth;
+        var cur = ctx.History[sideIdx, move.From, move.To];
+        ctx.History[sideIdx, move.From, move.To] = Math.Clamp(cur + bonus, 0, 200_000);
+    }
+
+    private static int EvaluatePerspective(Position pos)
+    {
+        var eval = Evaluate(pos);
+        return pos.WhiteToMove ? eval : -eval;
+    }
+
+    private static void CheckTimeout(SearchContext ctx)
+    {
+        ctx.NodeCounter++;
+        if ((ctx.NodeCounter & 1023) == 0 && ctx.Stopwatch.ElapsedMilliseconds >= ctx.TimeLimitMs)
+            throw new TimeoutException();
     }
 
     private static readonly int[] PawnTable =
