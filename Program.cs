@@ -66,6 +66,7 @@ internal sealed class ChessForm : Form
     private readonly Button _undoButton = new();
     private readonly CheckBox _showHintCheck = new();
     private readonly CheckBox _strongAntiDrawCheck = new();
+    private readonly CheckBox _mateInFewMovesCheck = new();
     private readonly Label _hintLabel = new();
     private readonly CheckBox _rotateBoardCheck = new();
     private readonly Label _accuracyLabel = new();
@@ -145,6 +146,7 @@ internal sealed class ChessForm : Form
         _undoButton.Click += (_, _) => UndoLastMove();
         _showHintCheck.CheckedChanged += (_, _) => RefreshHint();
         _strongAntiDrawCheck.CheckedChanged += (_, _) => RefreshHint();
+        _mateInFewMovesCheck.CheckedChanged += (_, _) => RefreshHint();
         _rotateBoardCheck.CheckedChanged += (_, _) => { _boardRotated = _rotateBoardCheck.Checked; Render(); RefreshHint(); };
         FormClosing += (_, _) => Engine.SaveLearning();
 
@@ -224,7 +226,7 @@ internal sealed class ChessForm : Form
             BackColor = SidebarBg,
             Font = new Font("Segoe UI", 10),
             Dock = DockStyle.Top,
-            Height = 140,
+            Height = 166,
             Padding = new Padding(10, 8, 10, 4)
         };
         _showHintCheck.Text = "Mostrar melhor lance";
@@ -239,12 +241,19 @@ internal sealed class ChessForm : Form
         _strongAntiDrawCheck.Dock = DockStyle.Top;
         _strongAntiDrawCheck.Height = 24;
         _strongAntiDrawCheck.Font = new Font("Segoe UI", 9);
+        _mateInFewMovesCheck.Text = "Mate em poucas jogadas";
+        _mateInFewMovesCheck.Checked = false;
+        _mateInFewMovesCheck.ForeColor = Color.White;
+        _mateInFewMovesCheck.Dock = DockStyle.Top;
+        _mateInFewMovesCheck.Height = 24;
+        _mateInFewMovesCheck.Font = new Font("Segoe UI", 9);
         _hintLabel.Dock = DockStyle.Fill;
         _hintLabel.Font = new Font("Segoe UI", 10, FontStyle.Bold);
         _hintLabel.ForeColor = HintTo;
         _hintLabel.TextAlign = ContentAlignment.TopLeft;
         _hintLabel.AutoEllipsis = true;
         hintBox.Controls.Add(_hintLabel);
+        hintBox.Controls.Add(_mateInFewMovesCheck);
         hintBox.Controls.Add(_strongAntiDrawCheck);
         hintBox.Controls.Add(_showHintCheck);
 
@@ -571,7 +580,8 @@ internal sealed class ChessForm : Form
                 MaxSearchDepth,
                 EvalTimeMs,
                 repetition,
-                RepetitionPenalty);
+                RepetitionPenalty,
+                _mateInFewMovesCheck.Checked);
         }
 
         var userScore = move.Equals(bestMove)
@@ -582,7 +592,8 @@ internal sealed class ChessForm : Form
                 MaxSearchDepth,
                 EvalTimeMs,
                 repetition,
-                RepetitionPenalty);
+                RepetitionPenalty,
+                _mateInFewMovesCheck.Checked);
         var (symbol, qualityName) = GetMoveQuality(bestScore, userScore, move, bestMove, posBefore);
 
         if (posBefore.WhiteToMove) _whiteStats = _whiteStats.Add(symbol);
@@ -595,7 +606,10 @@ internal sealed class ChessForm : Form
         var moveText = $"{(_movesList.Items.Count + 1).ToString(CultureInfo.InvariantCulture).PadLeft(2)}. {side}  {move.ToExplicitString()}  {symbol}";
         _movesList.Items.Add(moveText);
         _movesList.TopIndex = _movesList.Items.Count - 1;
-        _statusLabel.Text = $"Jogada: {move.ToExplicitString()}  {symbol} ({qualityName})";
+        var status = $"Jogada: {move.ToExplicitString()}  {symbol} ({qualityName})";
+        if (Engine.TryDescribeMateScore(userScore, out var mateInfo))
+            status += $" | {mateInfo}";
+        _statusLabel.Text = status;
         UpdateAccuracyLabel();
         UpdateRankingPanel();
     }
@@ -656,7 +670,8 @@ internal sealed class ChessForm : Form
                 MaxSearchDepth,
                 HintTimeMs,
                 repetition,
-                RepetitionPenalty);
+                RepetitionPenalty,
+                _mateInFewMovesCheck.Checked);
             if (best.IsEmpty || cts.Token.IsCancellationRequested) return;
             BeginInvoke(() =>
             {
@@ -665,7 +680,8 @@ internal sealed class ChessForm : Form
                 _bestMoveHintScore = bestScore;
                 _bestMoveHintKey = snapshotKey;
                 _hasBestHint = true;
-                _hintLabel.Text = $"Melhor lance: {best.ToExplicitString()}";
+                var mateSuffix = Engine.TryDescribeMateScore(bestScore, out var mateInfo) ? $" ({mateInfo})" : "";
+                _hintLabel.Text = $"Melhor lance: {best.ToExplicitString()}{mateSuffix}";
                 Render();
             });
         }, cts.Token);
@@ -798,6 +814,39 @@ internal readonly record struct ChessMove(int From, int To, char Promotion = '\0
         return true;
     }
 
+    public static bool TryParseForPosition(string input, Position position, out ChessMove move)
+    {
+        move = new ChessMove(-1, -1);
+        if (string.IsNullOrWhiteSpace(input)) return false;
+
+        var token = NormalizeMoveToken(input);
+        if (token.Equals("O-O", StringComparison.OrdinalIgnoreCase) || token.Equals("0-0", StringComparison.OrdinalIgnoreCase))
+            return TryBuildCastleMove(position, kingSide: true, out move);
+
+        if (token.Equals("O-O-O", StringComparison.OrdinalIgnoreCase) || token.Equals("0-0-0", StringComparison.OrdinalIgnoreCase))
+            return TryBuildCastleMove(position, kingSide: false, out move);
+
+        return TryParse(token, out move);
+    }
+
+    private static bool TryBuildCastleMove(Position position, bool kingSide, out ChessMove move)
+    {
+        var rank = position.WhiteToMove ? 7 : 0;
+        var from = rank * 8 + 4;
+        var to = rank * 8 + (kingSide ? 6 : 2);
+        var target = new ChessMove(from, to);
+        move = position.GenerateLegalMoves().FirstOrDefault(m => m.Equals(target));
+        return !move.IsEmpty;
+    }
+
+    private static string NormalizeMoveToken(string input)
+    {
+        var token = input.Trim();
+        while (token.Length > 0 && "+#!?".Contains(token[^1], StringComparison.Ordinal))
+            token = token[..^1];
+        return token;
+    }
+
     private static int ParseSquare(string sq)
     {
         if (sq.Length != 2) return -1;
@@ -843,11 +892,25 @@ internal sealed class Position
 {
     public char[,] Board { get; }
     public bool WhiteToMove { get; }
+    public bool WhiteCanCastleKingSide { get; }
+    public bool WhiteCanCastleQueenSide { get; }
+    public bool BlackCanCastleKingSide { get; }
+    public bool BlackCanCastleQueenSide { get; }
 
-    private Position(char[,] board, bool whiteToMove)
+    private Position(
+        char[,] board,
+        bool whiteToMove,
+        bool whiteCanCastleKingSide,
+        bool whiteCanCastleQueenSide,
+        bool blackCanCastleKingSide,
+        bool blackCanCastleQueenSide)
     {
         Board = board;
         WhiteToMove = whiteToMove;
+        WhiteCanCastleKingSide = whiteCanCastleKingSide;
+        WhiteCanCastleQueenSide = whiteCanCastleQueenSide;
+        BlackCanCastleKingSide = blackCanCastleKingSide;
+        BlackCanCastleQueenSide = blackCanCastleQueenSide;
     }
 
     public static Position CreateInitial()
@@ -868,7 +931,13 @@ internal sealed class Position
         for (var r = 0; r < 8; r++)
         for (var c = 0; c < 8; c++)
             b[r, c] = rows[r][c];
-        return new Position(b, true);
+        return new Position(
+            b,
+            true,
+            whiteCanCastleKingSide: true,
+            whiteCanCastleQueenSide: true,
+            blackCanCastleKingSide: true,
+            blackCanCastleQueenSide: true);
     }
 
     public Position MakeMove(ChessMove m)
@@ -877,7 +946,55 @@ internal sealed class Position
         var fr = m.From / 8; var fc = m.From % 8;
         var tr = m.To / 8; var tc = m.To % 8;
         var piece = clone[fr, fc];
+        var captured = clone[tr, tc];
+
+        var whiteCanCastleKingSide = WhiteCanCastleKingSide;
+        var whiteCanCastleQueenSide = WhiteCanCastleQueenSide;
+        var blackCanCastleKingSide = BlackCanCastleKingSide;
+        var blackCanCastleQueenSide = BlackCanCastleQueenSide;
+
+        if (piece == 'K')
+        {
+            whiteCanCastleKingSide = false;
+            whiteCanCastleQueenSide = false;
+        }
+        else if (piece == 'k')
+        {
+            blackCanCastleKingSide = false;
+            blackCanCastleQueenSide = false;
+        }
+        else if (piece == 'R')
+        {
+            if (fr == 7 && fc == 0) whiteCanCastleQueenSide = false;
+            else if (fr == 7 && fc == 7) whiteCanCastleKingSide = false;
+        }
+        else if (piece == 'r')
+        {
+            if (fr == 0 && fc == 0) blackCanCastleQueenSide = false;
+            else if (fr == 0 && fc == 7) blackCanCastleKingSide = false;
+        }
+
+        if (captured == 'R')
+        {
+            if (tr == 7 && tc == 0) whiteCanCastleQueenSide = false;
+            else if (tr == 7 && tc == 7) whiteCanCastleKingSide = false;
+        }
+        else if (captured == 'r')
+        {
+            if (tr == 0 && tc == 0) blackCanCastleQueenSide = false;
+            else if (tr == 0 && tc == 7) blackCanCastleKingSide = false;
+        }
+
         clone[fr, fc] = '.';
+
+        if ((piece == 'K' || piece == 'k') && Math.Abs(tc - fc) == 2)
+        {
+            var rookFromCol = tc > fc ? 7 : 0;
+            var rookToCol = tc > fc ? 5 : 3;
+            var rook = clone[fr, rookFromCol];
+            clone[fr, rookFromCol] = '.';
+            clone[fr, rookToCol] = rook;
+        }
 
         if ((piece == 'P' && tr == 0) || (piece == 'p' && tr == 7))
         {
@@ -886,7 +1003,13 @@ internal sealed class Position
         }
 
         clone[tr, tc] = piece;
-        return new Position(clone, !WhiteToMove);
+        return new Position(
+            clone,
+            !WhiteToMove,
+            whiteCanCastleKingSide,
+            whiteCanCastleQueenSide,
+            blackCanCastleKingSide,
+            blackCanCastleQueenSide);
     }
 
     public List<ChessMove> GenerateLegalMoves()
@@ -1016,6 +1139,60 @@ internal sealed class Position
             for (var dr = -1; dr <= 1; dr++)
             for (var dc = -1; dc <= 1; dc++)
                 if (dr != 0 || dc != 0) TryAdd(r + dr, c + dc);
+
+            if (!attacksOnly)
+            {
+                if (isWhite && r == 7 && c == 4)
+                {
+                    if (WhiteCanCastleKingSide &&
+                        Board[7, 5] == '.' &&
+                        Board[7, 6] == '.' &&
+                        Board[7, 7] == 'R' &&
+                        !IsSquareAttacked(7, 4, byWhite: false) &&
+                        !IsSquareAttacked(7, 5, byWhite: false) &&
+                        !IsSquareAttacked(7, 6, byWhite: false))
+                    {
+                        moves.Add(new ChessMove(7 * 8 + 4, 7 * 8 + 6));
+                    }
+
+                    if (WhiteCanCastleQueenSide &&
+                        Board[7, 1] == '.' &&
+                        Board[7, 2] == '.' &&
+                        Board[7, 3] == '.' &&
+                        Board[7, 0] == 'R' &&
+                        !IsSquareAttacked(7, 4, byWhite: false) &&
+                        !IsSquareAttacked(7, 3, byWhite: false) &&
+                        !IsSquareAttacked(7, 2, byWhite: false))
+                    {
+                        moves.Add(new ChessMove(7 * 8 + 4, 7 * 8 + 2));
+                    }
+                }
+                else if (!isWhite && r == 0 && c == 4)
+                {
+                    if (BlackCanCastleKingSide &&
+                        Board[0, 5] == '.' &&
+                        Board[0, 6] == '.' &&
+                        Board[0, 7] == 'r' &&
+                        !IsSquareAttacked(0, 4, byWhite: true) &&
+                        !IsSquareAttacked(0, 5, byWhite: true) &&
+                        !IsSquareAttacked(0, 6, byWhite: true))
+                    {
+                        moves.Add(new ChessMove(0 * 8 + 4, 0 * 8 + 6));
+                    }
+
+                    if (BlackCanCastleQueenSide &&
+                        Board[0, 1] == '.' &&
+                        Board[0, 2] == '.' &&
+                        Board[0, 3] == '.' &&
+                        Board[0, 0] == 'r' &&
+                        !IsSquareAttacked(0, 4, byWhite: true) &&
+                        !IsSquareAttacked(0, 3, byWhite: true) &&
+                        !IsSquareAttacked(0, 2, byWhite: true))
+                    {
+                        moves.Add(new ChessMove(0 * 8 + 4, 0 * 8 + 2));
+                    }
+                }
+            }
             return;
         }
 
@@ -1060,6 +1237,7 @@ internal static class Engine
         public Stopwatch Stopwatch { get; init; } = Stopwatch.StartNew();
         public int TimeLimitMs { get; init; }
         public int RepetitionPenalty { get; init; }
+        public bool PreferFastMate { get; init; }
         public Dictionary<ulong, int> Repetition { get; init; } = new();
         public Dictionary<ulong, TTEntry> TT { get; init; } = new(1 << 15);
         public ChessMove?[,] Killers { get; init; } = new ChessMove?[64, 2];
@@ -1081,6 +1259,8 @@ internal static class Engine
     }
 
     private const int INF = 1_000_000;
+    private const int MateScore = 900_000;
+    private const int MateScoreWindow = 2048;
     private static readonly Dictionary<ulong, Dictionary<ChessMove, int>> LearnedMoveWeights = new();
     private static readonly Dictionary<ulong, List<ChessMove>> OpeningBook = new();
     private static readonly string LearningDir =
@@ -1097,6 +1277,16 @@ internal static class Engine
         return move;
     }
 
+    public static bool TryDescribeMateScore(int score, out string description)
+    {
+        description = "";
+        if (!TryGetMateDistanceInPlies(score, out var plies)) return false;
+
+        var lances = Math.Max(1, (plies + 1) / 2);
+        description = score > 0 ? $"Mate em {lances}" : $"Sofre mate em {lances}";
+        return true;
+    }
+
     public static ulong PositionKey(Position pos)
     {
         unchecked
@@ -1110,6 +1300,10 @@ internal static class Engine
             }
             hash ^= pos.WhiteToMove ? 1UL : 0UL;
             hash *= 1099511628211UL;
+            if (pos.WhiteCanCastleKingSide) { hash ^= 2UL; hash *= 1099511628211UL; }
+            if (pos.WhiteCanCastleQueenSide) { hash ^= 4UL; hash *= 1099511628211UL; }
+            if (pos.BlackCanCastleKingSide) { hash ^= 8UL; hash *= 1099511628211UL; }
+            if (pos.BlackCanCastleQueenSide) { hash ^= 16UL; hash *= 1099511628211UL; }
             return hash;
         }
     }
@@ -1119,34 +1313,42 @@ internal static class Engine
         int maxDepth,
         int timeLimitMs,
         Dictionary<ulong, int>? repetitionMap,
-        int repetitionPenalty)
+        int repetitionPenalty,
+        bool preferFastMate = false)
     {
         LoadOpeningBook();
         var legalMoves = pos.GenerateLegalMoves();
         if (legalMoves.Count == 0) return (new ChessMove(-1, -1), 0);
 
-        if (TryGetBookMove(pos, legalMoves, out var bookMove))
+        if (!preferFastMate && TryGetBookMove(pos, legalMoves, out var bookMove))
             return (bookMove, 20);
+
+        var targetDepth = Math.Max(1, maxDepth + (preferFastMate ? 2 : 0));
+        var targetTime = Math.Max(40, timeLimitMs + (preferFastMate ? 350 : 0));
 
         var ctx = new SearchContext
         {
-            TimeLimitMs = Math.Max(40, timeLimitMs),
+            TimeLimitMs = targetTime,
             RepetitionPenalty = repetitionPenalty,
+            PreferFastMate = preferFastMate,
             Repetition = repetitionMap is null ? new Dictionary<ulong, int>() : new Dictionary<ulong, int>(repetitionMap)
         };
 
         var bestMove = legalMoves[0];
         var bestScore = -INF;
 
-        for (var depth = 1; depth <= Math.Max(1, maxDepth); depth++)
+        for (var depth = 1; depth <= targetDepth; depth++)
         {
             try
             {
                 var (iterMove, iterScore) = SearchRoot(pos, legalMoves, depth, ctx);
                 if (!iterMove.IsEmpty)
                 {
-                    bestMove = iterMove;
-                    bestScore = iterScore;
+                    if (IsBetterScore(iterScore, bestScore, preferFastMate))
+                    {
+                        bestMove = iterMove;
+                        bestScore = iterScore;
+                    }
                 }
             }
             catch (TimeoutException)
@@ -1178,7 +1380,7 @@ internal static class Engine
             CheckTimeout(ctx);
             var child = pos.MakeMove(move);
             var score = -Negamax(child, depth - 1, -beta, -alpha, 1, ctx);
-            if (score > bestScore)
+            if (IsBetterScore(score, bestScore, ctx.PreferFastMate))
             {
                 bestScore = score;
                 bestMove = move;
@@ -1196,19 +1398,23 @@ internal static class Engine
         int maxDepth,
         int timeLimitMs,
         Dictionary<ulong, int>? repetitionMap,
-        int repetitionPenalty)
+        int repetitionPenalty,
+        bool preferFastMate = false)
     {
         var next = pos.MakeMove(move);
+        var targetDepth = Math.Max(1, maxDepth + (preferFastMate ? 2 : 0));
+        var targetTime = Math.Max(40, timeLimitMs + (preferFastMate ? 350 : 0));
         var ctx = new SearchContext
         {
-            TimeLimitMs = Math.Max(40, timeLimitMs),
+            TimeLimitMs = targetTime,
             RepetitionPenalty = repetitionPenalty,
+            PreferFastMate = preferFastMate,
             Repetition = repetitionMap is null ? new Dictionary<ulong, int>() : new Dictionary<ulong, int>(repetitionMap)
         };
 
         try
         {
-            return -Negamax(next, Math.Max(0, maxDepth - 1), -INF, INF, 1, ctx);
+            return -Negamax(next, Math.Max(0, targetDepth - 1), -INF, INF, 1, ctx);
         }
         catch (TimeoutException)
         {
@@ -1218,6 +1424,8 @@ internal static class Engine
 
     public static void LearnFromMove(Position pos, ChessMove move, string qualitySymbol)
     {
+        LoadOpeningBook();
+
         var delta = qualitySymbol switch
         {
             "!!" => 4,
@@ -1229,9 +1437,13 @@ internal static class Engine
             "???" => -3,
             _ => 0
         };
-        if (delta == 0) return;
 
         var key = PositionKey(pos);
+        if (OpeningBook.TryGetValue(key, out var bookMoves) && bookMoves.Contains(move))
+            delta += delta >= 0 ? 2 : 1;
+
+        if (delta == 0) return;
+
         if (!LearnedMoveWeights.TryGetValue(key, out var map))
         {
             map = new Dictionary<ChessMove, int>();
@@ -1312,7 +1524,7 @@ internal static class Engine
         var pos = Position.CreateInitial();
         foreach (var moveStr in positionMoves)
         {
-            if (!ChessMove.TryParse(moveStr, out var move)) return;
+            if (!ChessMove.TryParseForPosition(moveStr, pos, out var move)) return;
             var legal = pos.GenerateLegalMoves();
             if (!legal.Contains(move)) return;
             pos = pos.MakeMove(move);
@@ -1322,7 +1534,7 @@ internal static class Engine
         var accepted = new List<ChessMove>();
         foreach (var bm in bookMoves)
         {
-            if (!ChessMove.TryParse(bm, out var move)) continue;
+            if (!ChessMove.TryParseForPosition(bm, pos, out var move)) continue;
             if (legalMoves.Contains(move)) accepted.Add(move);
         }
         if (accepted.Count == 0) return;
@@ -1428,7 +1640,7 @@ internal static class Engine
         if (legalMoves.Count == 0)
         {
             ctx.Repetition[posHash] = seen;
-            if (pos.IsInCheck(pos.WhiteToMove)) return -100_000 + (4 - depth);
+            if (pos.IsInCheck(pos.WhiteToMove)) return -MateScore + ply;
             return 0;
         }
 
@@ -1440,7 +1652,7 @@ internal static class Engine
         {
             var child = pos.MakeMove(move);
             var score = -Negamax(child, depth - 1, -beta, -alpha, ply + 1, ctx);
-            if (score > best)
+            if (IsBetterScore(score, best, ctx.PreferFastMate))
             {
                 best = score;
                 bestMove = move;
@@ -1517,6 +1729,9 @@ internal static class Engine
 
             if (!tacticalOnly)
             {
+                if (ctx.PreferFastMate && IsCheckingMove(pos, m))
+                    score += 14_000;
+
                 if (ply < ctx.Killers.GetLength(0))
                 {
                     if (ctx.Killers[ply, 0].HasValue && m.Equals(ctx.Killers[ply, 0]!.Value)) score += 900_000;
@@ -1547,8 +1762,43 @@ internal static class Engine
         return pos.Board[tr, tc] != '.';
     }
 
+    private static bool IsCheckingMove(Position pos, ChessMove move)
+    {
+        var child = pos.MakeMove(move);
+        return child.IsInCheck(child.WhiteToMove);
+    }
+
     private static bool IsTacticalMove(Position pos, ChessMove move) =>
         IsCapture(pos, move) || move.Promotion != '\0';
+
+    private static bool TryGetMateDistanceInPlies(int score, out int plies)
+    {
+        plies = 0;
+        var abs = Math.Abs(score);
+        if (abs < MateScore - MateScoreWindow || abs > MateScore) return false;
+        plies = MateScore - abs;
+        return plies >= 0;
+    }
+
+    private static bool IsBetterScore(int candidate, int currentBest, bool preferFastMate)
+    {
+        if (candidate == currentBest) return false;
+        if (!preferFastMate) return candidate > currentBest;
+
+        var candMate = TryGetMateDistanceInPlies(candidate, out var candPlies);
+        var bestMate = TryGetMateDistanceInPlies(currentBest, out var bestPlies);
+
+        if (candidate > 0 && candMate)
+        {
+            if (!(currentBest > 0 && bestMate)) return true;
+            if (candPlies != bestPlies) return candPlies < bestPlies;
+        }
+
+        if (candidate < 0 && candMate && currentBest < 0 && bestMate && candPlies != bestPlies)
+            return candPlies > bestPlies;
+
+        return candidate > currentBest;
+    }
 
     private static void UpdateKillers(SearchContext ctx, int ply, ChessMove move)
     {

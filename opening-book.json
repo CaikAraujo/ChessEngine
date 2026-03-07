@@ -30,5 +30,49 @@
   {
     "positionMoves": ["d2d4", "d7d5"],
     "bookMoves": ["c2c4", "g1f3", "e2e3"]
+  },
+  {
+    "positionMoves": ["e2e4", "e7e5", "g1f3", "b8c6"],
+    "bookMoves": ["f1b5", "f1c4", "d2d4"]
+  },
+  {
+    "positionMoves": ["e2e4", "e7e5", "g1f3", "b8c6", "f1b5"],
+    "bookMoves": ["a7a6", "g8f6", "f7f5"]
+  },
+  {
+    "positionMoves": ["e2e4", "e7e5", "g1f3", "b8c6", "f1b5", "a7a6", "b5a4", "g8f6"],
+    "bookMoves": ["O-O", "d2d3", "c2c3"]
+  },
+  {
+    "positionMoves": ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "f8c5"],
+    "bookMoves": ["c2c3", "d2d3", "O-O"]
+  },
+  {
+    "positionMoves": ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "f8c5", "c2c3", "g8f6", "d2d3"],
+    "bookMoves": ["O-O", "d7d6"]
+  },
+  {
+    "positionMoves": ["d2d4", "d7d5", "c2c4"],
+    "bookMoves": ["e7e6", "c7c6", "d5c4"]
+  },
+  {
+    "positionMoves": ["d2d4", "d7d5", "c2c4", "e7e6", "b1c3"],
+    "bookMoves": ["g8f6", "f8e7", "c7c5"]
+  },
+  {
+    "positionMoves": ["d2d4", "g8f6", "c2c4", "g7g6"],
+    "bookMoves": ["b1c3", "g2g3", "g1f3"]
+  },
+  {
+    "positionMoves": ["e2e4", "c7c5", "g1f3", "d7d6", "d2d4", "c5d4", "f3d4"],
+    "bookMoves": ["g8f6", "a7a6", "b8c6"]
+  },
+  {
+    "positionMoves": ["e2e4", "e7e6", "d2d4", "d7d5", "b1c3"],
+    "bookMoves": ["g8f6", "f8b4", "d5e4"]
+  },
+  {
+    "positionMoves": ["e2e4", "c7c6", "d2d4", "d7d5", "b1c3"],
+    "bookMoves": ["d5e4", "g8f6", "d5d4"]
   }
 ]
