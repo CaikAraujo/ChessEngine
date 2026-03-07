@@ -92,6 +92,8 @@ internal sealed class ChessForm : Form
 
     private int DisplayToBoard(int displayRow, int displayCol) =>
         _boardRotated ? (7 - displayRow) * 8 + (7 - displayCol) : displayRow * 8 + displayCol;
+    private bool PlayerSideIsWhite => !_boardRotated;
+    private bool IsPlayerSideToMove(Position position) => position.WhiteToMove == PlayerSideIsWhite;
     private int RepetitionPenalty => _strongAntiDrawCheck.Checked ? 90 : 16;
 
     private static readonly Color DarkBg = Color.FromArgb(45, 52, 54);
@@ -505,6 +507,15 @@ internal sealed class ChessForm : Form
         var chosen = legalMoves.FirstOrDefault(m => m.From == _selectedSquare && m.To == clicked);
         if (chosen.IsEmpty)
         {
+            if (TryResolveCastleByRookClick(_selectedSquare, clicked, legalMoves, out var castleMove))
+            {
+                PlayMove(castleMove, _position);
+                _selectedSquare = -1;
+                Render();
+                RefreshHint();
+                return;
+            }
+
             var maybeOtherPiece = PieceAt(clicked);
             if (maybeOtherPiece != '.' && IsWhitePiece(maybeOtherPiece) == _position.WhiteToMove)
             {
@@ -522,6 +533,41 @@ internal sealed class ChessForm : Form
         _selectedSquare = -1;
         Render();
         RefreshHint();
+    }
+
+    private bool TryResolveCastleByRookClick(
+        int selectedSquare,
+        int clickedSquare,
+        List<ChessMove> legalMoves,
+        out ChessMove castleMove)
+    {
+        castleMove = default;
+
+        var selectedPiece = PieceAt(selectedSquare);
+        if (char.ToLowerInvariant(selectedPiece) != 'k') return false;
+        if (IsWhitePiece(selectedPiece) != _position.WhiteToMove) return false;
+
+        var clickedPiece = PieceAt(clickedSquare);
+        if (char.ToLowerInvariant(clickedPiece) != 'r') return false;
+        if (IsWhitePiece(clickedPiece) != _position.WhiteToMove) return false;
+
+        var kingRow = selectedSquare / 8;
+        var kingCol = selectedSquare % 8;
+        var rookRow = clickedSquare / 8;
+        var rookCol = clickedSquare % 8;
+        if (kingRow != rookRow) return false;
+        if (rookCol == kingCol) return false;
+
+        var castleToCol = rookCol > kingCol ? 6 : 2;
+        var castleToSquare = kingRow * 8 + castleToCol;
+        var candidate = legalMoves.FirstOrDefault(m =>
+            m.From == selectedSquare &&
+            m.To == castleToSquare &&
+            Math.Abs((m.To % 8) - (m.From % 8)) == 2);
+
+        if (candidate.IsEmpty) return false;
+        castleMove = candidate;
+        return true;
     }
 
     private static int MaterialForSide(Position pos, bool whiteSide)
@@ -568,6 +614,7 @@ internal sealed class ChessForm : Form
     private void PlayMove(ChessMove move, Position posBefore)
     {
         var repetition = BuildRepetitionMap();
+        var preferFastMateForCurrentSide = _mateInFewMovesCheck.Checked && IsPlayerSideToMove(posBefore);
         _history.Push(new HistoryEntry(
             posBefore,
             _whiteStats,
@@ -601,7 +648,7 @@ internal sealed class ChessForm : Form
                 EvalTimeMs,
                 repetition,
                 RepetitionPenalty,
-                _mateInFewMovesCheck.Checked);
+                preferFastMateForCurrentSide);
         var (symbol, qualityName) = GetMoveQuality(bestScore, userScore, move, bestMove, posBefore);
 
         if (posBefore.WhiteToMove) _whiteStats = _whiteStats.Add(symbol);
@@ -617,6 +664,13 @@ internal sealed class ChessForm : Form
         var status = $"Jogada: {move.ToExplicitString()}  {symbol} ({qualityName})";
         if (Engine.TryDescribeMateScore(userScore, out var mateInfo))
             status += $" | {mateInfo}";
+        else if (preferFastMateForCurrentSide)
+        {
+            if (Engine.TryDescribeMateScore(bestScore, out var bestMate))
+                status += $" | Mate encontrado: {bestMate}";
+            else
+                status += " | Sem mate forçado no horizonte atual";
+        }
         _statusLabel.Text = status;
         UpdateAccuracyLabel();
         UpdateRankingPanel();
@@ -687,7 +741,18 @@ internal sealed class ChessForm : Form
                 _bestMoveHintScore = bestScore;
                 _bestMoveHintKey = snapshotKey;
                 _hasBestHint = true;
-                var mateSuffix = Engine.TryDescribeMateScore(bestScore, out var mateInfo) ? $" ({mateInfo})" : "";
+                var mateSuffix = "";
+                if (_mateInFewMovesCheck.Checked && IsPlayerSideToMove(snapshot))
+                {
+                    mateSuffix = Engine.TryDescribeMateScore(bestScore, out var mateInfo)
+                        ? $" (Mate encontrado: {mateInfo})"
+                        : " (Sem mate forçado no horizonte atual)";
+                }
+                else if (Engine.TryDescribeMateScore(bestScore, out var mateInfo))
+                {
+                    mateSuffix = $" ({mateInfo})";
+                }
+
                 _hintLabel.Text = $"Melhor lance: {best.ToExplicitString()}{mateSuffix}";
                 Render();
             });
@@ -701,7 +766,11 @@ internal sealed class ChessForm : Form
         out ChessMove bestMove,
         out int bestScore)
     {
-        if (_proEngineCheck.Checked &&
+        var applyForCurrentSide = IsPlayerSideToMove(position);
+        var useProEngine = _proEngineCheck.Checked && applyForCurrentSide;
+        var preferFastMate = _mateInFewMovesCheck.Checked && applyForCurrentSide;
+
+        if (useProEngine &&
             UciEngineService.TryFindBestMove(position, thinkTimeMs, out var proMove, out var proScore))
         {
             bestMove = proMove;
@@ -715,7 +784,7 @@ internal sealed class ChessForm : Form
             thinkTimeMs,
             repetition,
             RepetitionPenalty,
-            _mateInFewMovesCheck.Checked);
+            preferFastMate);
     }
 
     private Dictionary<ulong, int> BuildRepetitionMap()
@@ -1340,7 +1409,7 @@ internal static class Engine
         }
     }
 
-    public static (ChessMove move, int score) FindBestMoveAndScore(
+        public static (ChessMove move, int score) FindBestMoveAndScore(
         Position pos,
         int maxDepth,
         int timeLimitMs,
@@ -1358,8 +1427,11 @@ internal static class Engine
         if (!preferFastMate && TryGetBookMove(pos, legalMoves, out var bookMove))
             return (bookMove, 20);
 
-        var targetDepth = Math.Max(1, maxDepth + (preferFastMate ? 2 : 0));
-        var targetTime = Math.Max(40, timeLimitMs + (preferFastMate ? 350 : 0));
+        // Quando o modo "Mate em poucas jogadas" está ativo, usamos
+        // uma busca significativamente mais profunda e com mais tempo,
+        // mesmo que isso deixe o motor mais pesado.
+        var targetDepth = Math.Max(1, maxDepth + (preferFastMate ? 4 : 0));
+        var targetTime = Math.Max(120, timeLimitMs + (preferFastMate ? 1000 : 0));
 
         var ctx = new SearchContext
         {
@@ -1460,7 +1532,7 @@ internal static class Engine
         return (bestMove, bestScore);
     }
 
-    public static int EvaluateMove(
+        public static int EvaluateMove(
         Position pos,
         ChessMove move,
         int maxDepth,
@@ -1470,8 +1542,10 @@ internal static class Engine
         bool preferFastMate = false)
     {
         var next = pos.MakeMove(move);
-        var targetDepth = Math.Max(1, maxDepth + (preferFastMate ? 2 : 0));
-        var targetTime = Math.Max(40, timeLimitMs + (preferFastMate ? 350 : 0));
+        // Segue a mesma lógica de deixar a busca mais pesada
+        // quando o usuário marca "Mate em poucas jogadas".
+        var targetDepth = Math.Max(1, maxDepth + (preferFastMate ? 4 : 0));
+        var targetTime = Math.Max(120, timeLimitMs + (preferFastMate ? 1000 : 0));
         var ctx = new SearchContext
         {
             TimeLimitMs = targetTime,
